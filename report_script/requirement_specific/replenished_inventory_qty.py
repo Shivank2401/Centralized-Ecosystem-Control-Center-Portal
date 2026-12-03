@@ -34,8 +34,10 @@ from __future__ import annotations
 import argparse
 import io
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -58,6 +60,7 @@ CLIENT = "KNC"
 PROCESS_GEOS: Optional[List[str]] = None
 SAVE_OUTPUT = True
 UPLOAD_TO_AZURE = True
+MAX_WORKERS = 4
 
 AZURE_CONTAINER = "thrive-client-kinetica"
 AZURE_BLOB_FOLDER = "sanity_data/datahive/replenished_inventory"
@@ -125,6 +128,7 @@ PREFERRED_COLS = [
     "amazon_sellable",
     "dos",
     "stock_status",
+    "total_received_quantity",
     "total_receiving_qty",
     "qty_sold_7days",
     "qty_sold_14days",
@@ -205,28 +209,56 @@ def read_parquet_columns(source, columns: Sequence[str]) -> pd.DataFrame:
     return frame.loc[:, keep].copy()
 
 
-def download_azure_parquet(blob_name: str, columns: Sequence[str]) -> pd.DataFrame:
-    """Download one parquet from thrive-client-kinetica. Empty frame if missing."""
-    conn = azure_connection_string()
-    if not conn:
-        print(f"  [azure] no connection string; skip {blob_name}")
-        return pd.DataFrame()
-    from azure.storage.blob import BlobServiceClient
+_AZURE_CACHE: Dict[str, pd.DataFrame] = {}
+_AZURE_LOCKS: Dict[str, threading.Lock] = {}
+_AZURE_LOCKS_GUARD = threading.Lock()
 
-    print(f"  [azure] read {AZURE_CONTAINER}/{blob_name}")
-    try:
-        client = BlobServiceClient.from_connection_string(conn)
-        blob = client.get_blob_client(container=AZURE_CONTAINER, blob=blob_name)
-        raw = blob.download_blob().readall()
-    except Exception as exc:  # noqa: BLE001
-        print(f"  [azure] {blob_name} unavailable: {type(exc).__name__}: {exc}")
-        return pd.DataFrame()
-    if not raw:
-        print(f"  [azure] {blob_name} is empty")
-        return pd.DataFrame()
-    frame = read_parquet_columns(raw, columns)
-    print(f"  [azure] {blob_name} -> {len(frame):,} rows")
-    return frame
+
+def _azure_blob_lock(blob_name: str) -> threading.Lock:
+    with _AZURE_LOCKS_GUARD:
+        lock = _AZURE_LOCKS.get(blob_name)
+        if lock is None:
+            lock = threading.Lock()
+            _AZURE_LOCKS[blob_name] = lock
+        return lock
+
+
+def download_azure_parquet(blob_name: str, columns: Sequence[str]) -> pd.DataFrame:
+    """Download one parquet from thrive-client-kinetica. Cached so parallel geos share it."""
+    lock = _azure_blob_lock(blob_name)
+    with lock:
+        cached = _AZURE_CACHE.get(blob_name)
+        if cached is not None:
+            print(f"  [azure] cache hit {blob_name} ({len(cached):,} rows)")
+            return cached.copy()
+
+        conn = azure_connection_string()
+        if not conn:
+            print(f"  [azure] no connection string; skip {blob_name}")
+            frame = pd.DataFrame()
+            _AZURE_CACHE[blob_name] = frame
+            return frame.copy()
+        from azure.storage.blob import BlobServiceClient
+
+        print(f"  [azure] read {AZURE_CONTAINER}/{blob_name}")
+        try:
+            client = BlobServiceClient.from_connection_string(conn)
+            blob = client.get_blob_client(container=AZURE_CONTAINER, blob=blob_name)
+            raw = blob.download_blob().readall()
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [azure] {blob_name} unavailable: {type(exc).__name__}: {exc}")
+            frame = pd.DataFrame()
+            _AZURE_CACHE[blob_name] = frame
+            return frame.copy()
+        if not raw:
+            print(f"  [azure] {blob_name} is empty")
+            frame = pd.DataFrame()
+            _AZURE_CACHE[blob_name] = frame
+            return frame.copy()
+        frame = read_parquet_columns(raw, columns)
+        print(f"  [azure] {blob_name} -> {len(frame):,} rows")
+        _AZURE_CACHE[blob_name] = frame
+        return frame.copy()
 
 
 def _country_series(df: pd.DataFrame) -> pd.Series:
@@ -298,17 +330,24 @@ def load_shipping(geo: str) -> pd.DataFrame:
 
 
 def pivot_shipping(shipping: pd.DataFrame, geo: str) -> pd.DataFrame:
-    """Notebook: received qty by receiving_date, plus total_receiving_qty."""
-    empty = pd.DataFrame(
-        columns=["sku", "country", "platform", "total_receiving_qty"]
-    )
-    if shipping.empty or "sku" not in shipping.columns:
-        return empty
+    """
+    Received qty pivoted by this geo's own receiving dates.
+
+    Date columns are not shared across geos. If this geo has no receiving_date
+    values, return an empty frame so the caller can set total_received_quantity
+    to 0 on every SKU instead of writing blank date columns.
+    """
+    if shipping.empty or "sku" not in shipping.columns or "receiving_date" not in shipping.columns:
+        print(f"  [{geo}] no receiving_date rows — total_received_quantity will be 0")
+        return pd.DataFrame()
+
     work = shipping.copy()
     work["receiving_date"] = pd.to_datetime(work["receiving_date"], errors="coerce")
     work = work.dropna(subset=["receiving_date", "sku"])
     if work.empty:
-        return empty
+        print(f"  [{geo}] receiving_date is blank — total_received_quantity will be 0")
+        return pd.DataFrame()
+
     work["receiving_date"] = work["receiving_date"].dt.strftime("%Y-%m-%d")
     work["total_received_quantity"] = pd.to_numeric(
         work["total_received_quantity"], errors="coerce"
@@ -323,12 +362,21 @@ def pivot_shipping(shipping: pd.DataFrame, geo: str) -> pd.DataFrame:
         fill_value=0,
     ).reset_index()
     pivoted.columns.name = None
-    date_cols = [c for c in pivoted.columns if c not in {"sku", "country", "platform"}]
-    pivoted["total_receiving_qty"] = pivoted[date_cols].sum(axis=1) if date_cols else 0
-    pivoted.insert(3, "total_receiving_qty", pivoted.pop("total_receiving_qty"))
+    id_cols = {"sku", "country", "platform"}
+    date_cols = [c for c in pivoted.columns if c not in id_cols]
+    pivoted["total_received_quantity"] = (
+        pivoted[date_cols].sum(axis=1) if date_cols else 0
+    )
+    # Keep the notebook name used by sellable_with_inbound.
+    pivoted["total_receiving_qty"] = pivoted["total_received_quantity"]
     pivoted["country"] = geo.upper()
     pivoted["platform"] = "amazon"
-    print(f"  [{geo}] shipping pivot rows={len(pivoted):,} date cols={len(date_cols)}")
+    front = ["sku", "country", "platform", "total_received_quantity", "total_receiving_qty"]
+    pivoted = pivoted.loc[:, front + date_cols]
+    print(
+        f"  [{geo}] shipping pivot rows={len(pivoted):,} "
+        f"receiving dates={date_cols or ['(none)']}"
+    )
     return pivoted
 
 
@@ -527,19 +575,33 @@ def build_geography_tracker(geo: str) -> pd.DataFrame:
     )
 
     print(f">>> STEP: [{geo}] merge receiving shipments")
-    if "total_receiving_qty" not in shipping.columns:
-        shipping["total_receiving_qty"] = 0
-    main = pd.merge(
-        main,
-        shipping,
-        on=["sku", "country", "platform"],
-        how="left",
-    )
-    main = _fill_numeric(main)
-    if "total_receiving_qty" not in main.columns:
+    if shipping.empty:
+        # No receiving dates for this geo: keep a real 0 column, not a blank date col.
+        main["total_received_quantity"] = 0
         main["total_receiving_qty"] = 0
+        print(f"  [{geo}] total_received_quantity filled with 0 ({len(main):,} rows)")
+    else:
+        main = pd.merge(
+            main,
+            shipping,
+            on=["sku", "country", "platform"],
+            how="left",
+        )
+        main["total_received_quantity"] = pd.to_numeric(
+            main["total_received_quantity"], errors="coerce"
+        ).fillna(0)
+        main["total_receiving_qty"] = main["total_received_quantity"]
+        for col in main.columns:
+            if isinstance(col, str) and len(col) == 10 and col[4] == "-" and col[7] == "-":
+                main[col] = pd.to_numeric(main[col], errors="coerce").fillna(0)
 
     print(f">>> STEP: [{geo}] lead-time DOS and estimated shipment qty")
+    main["total_receiving_qty"] = pd.to_numeric(
+        main["total_receiving_qty"], errors="coerce"
+    ).fillna(0)
+    main["amazon_sellable"] = pd.to_numeric(
+        main["amazon_sellable"], errors="coerce"
+    ).fillna(0)
     main["sellable_with_inbound"] = main["total_receiving_qty"] + main["amazon_sellable"]
 
     # Calculate lead time adjusted inventory
@@ -594,21 +656,26 @@ def build_geography_tracker(geo: str) -> pd.DataFrame:
 # Save / upload
 # =============================================================================
 
-def save_geography_outputs(df: pd.DataFrame, folder: Path) -> List[Path]:
-    if df.empty or "country" not in df.columns:
-        print("[WARN] Nothing to save")
+def save_geo_frame(df: pd.DataFrame, folder: Path, geo: str) -> List[Path]:
+    """Write one geo as-is so its receiving-date columns are not mixed with other geos."""
+    if df.empty:
+        print(f"  [{geo}] nothing to save")
         return []
     folder.mkdir(parents=True, exist_ok=True)
-    saved: List[Path] = []
-    print(f"\n>>> STEP: save local replenished inventory -> {folder}")
-    for geo, geo_df in df.groupby("country", sort=True):
-        code = str(geo).upper()
-        parquet_path = folder / f"{code}_{FILE_STEM}.parquet"
-        csv_path = folder / f"{code}_{FILE_STEM}.csv"
-        geo_df.to_parquet(parquet_path, index=False)
-        geo_df.to_csv(csv_path, index=False)
-        saved.extend([parquet_path, csv_path])
-        print(f"  [{code}] {len(geo_df):,} rows -> {parquet_path.name}, {csv_path.name}")
+    code = str(geo).upper()
+    parquet_path = folder / f"{code}_{FILE_STEM}.parquet"
+    csv_path = folder / f"{code}_{FILE_STEM}.csv"
+    df.to_parquet(parquet_path, index=False)
+    saved = [parquet_path]
+    try:
+        df.to_csv(csv_path, index=False)
+        saved.append(csv_path)
+        print(f"  [{code}] {len(df):,} rows -> {parquet_path.name}, {csv_path.name}")
+    except PermissionError:
+        print(
+            f"  [{code}] {len(df):,} rows -> {parquet_path.name}; "
+            f"csv locked, close {csv_path.name} and rerun to refresh it"
+        )
     return saved
 
 
@@ -661,19 +728,30 @@ def build_replenished_inventory(
     print(f"Upload : {upload_to_azure}")
     print("=" * 60)
 
-    frames: List[pd.DataFrame] = []
+    by_geo: Dict[str, pd.DataFrame] = {}
+    master = pd.DataFrame()
     run_log = ReportRunLog(CLIENT, "replenished_inventory")
+    workers = max(1, min(MAX_WORKERS, len(selected)))
+    print(f"\n>>> STEP: process {len(selected)} geos in parallel (workers={workers})")
     try:
-        for geo in selected:
-            try:
-                tracker = build_geography_tracker(geo)
-                if not tracker.empty:
-                    frames.append(tracker)
-                run_log.append(f"[{CLIENT}] [{geo}] rows={len(tracker):,}")
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{CLIENT}] [{geo}] ERROR: {exc}")
-                run_log.append(f"[{CLIENT}] [{geo}] ERROR: {exc}")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(build_geography_tracker, geo): geo for geo in selected
+            }
+            for fut in as_completed(futures):
+                geo = futures[fut]
+                try:
+                    tracker = fut.result()
+                    by_geo[geo] = tracker
+                    run_log.append(f"[{CLIENT}] [{geo}] rows={len(tracker):,}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[{CLIENT}] [{geo}] ERROR: {exc}")
+                    run_log.append(f"[{CLIENT}] [{geo}] ERROR: {exc}")
+                    by_geo[geo] = pd.DataFrame()
 
+        frames = [by_geo[geo] for geo in selected if geo in by_geo and not by_geo[geo].empty]
+        # Returned frame is for the console only. Files are saved per geo so
+        # receiving-date columns stay specific to that geography.
         master = (
             pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
         )
@@ -684,8 +762,14 @@ def build_replenished_inventory(
         run_log.append(
             f"[{CLIENT}] combined geos_ok={len(frames)}/{len(selected)} rows={len(master):,}"
         )
-        if save_output and not master.empty:
-            saved = save_geography_outputs(master, folder)
+        if save_output:
+            print(f"\n>>> STEP: save local replenished inventory -> {folder}")
+            saved: List[Path] = []
+            for geo in selected:
+                frame = by_geo.get(geo)
+                if frame is None or frame.empty:
+                    continue
+                saved.extend(save_geo_frame(frame, folder, geo))
             if upload_to_azure and saved:
                 upload_trackers(saved)
     finally:
