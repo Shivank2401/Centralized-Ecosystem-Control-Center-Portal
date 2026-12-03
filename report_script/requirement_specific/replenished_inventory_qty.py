@@ -95,9 +95,7 @@ INVENTORY_COLS = [
     "product_category",
     "afn_fulfillable_quantity",
     "fc_transfer",
-    "afn_fc_transfer_quantity",
     "amazon_reserved",
-    "afn_reserved_quantity",
     "country",
     "geography",
     "platform",
@@ -115,6 +113,7 @@ ORDERS_COLS = [
 PREFERRED_COLS = [
     "country",
     "platform",
+    "client",
     "date",
     "product_category",
     "asin",
