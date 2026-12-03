@@ -8,7 +8,9 @@ Covers:
       {cc}_shipments_summary.{json|csv|parquet}
   - SKU map: esh_sku_cleaning / knc_sku_cleaning (same as orders_report)
   - Local: sanity_data/{CLIENT}/shipping_queue/{GEO}_amazon_shipping_queue.parquet|.csv
-  - Azure out: CONTAINER_NAME_{ESH|KNC}/sanity_data/shipping_queue/{GEO}_*.csv|.parquet
+  - Azure out:
+      ESH thrive-client-ecosoulhome / KNC thrive-client-kinetica
+      sanity_data/shipping_queue/{GEO}_shipping_queue.parquet
 
 Adding a NEW client:
   1. Add client + geos in client.yaml / geography.yaml
@@ -63,6 +65,11 @@ UPLOAD_TO_AZURE = True
 OUTPUT_SUBDIR = "shipping_queue"
 NAME_SUFFIX = "amazon_shipping_queue"
 AZURE_BLOB_FOLDER = "sanity_data/shipping_queue"
+# Output containers (wrappers esh_shipping_queue / knc_shipping_queue)
+AZURE_OUTPUT_CONTAINERS = {
+    "ESH": "thrive-client-ecosoulhome",
+    "KNC": "thrive-client-kinetica",
+}
 
 # Raw dump container env vars (try first, then CONTAINER_NAME_{CLIENT})
 _RAW_CONTAINER_ENV: Dict[str, tuple[str, ...]] = {
@@ -128,8 +135,24 @@ def output_dir_for(client_code: str) -> Path:
 
 
 def country_output_stem(country_code: str) -> str:
-    """e.g. US_amazon_shipping_queue (uppercase country code + suffix)."""
+    """Local file stem, e.g. US_amazon_shipping_queue."""
     return f"{normalize_country_code(country_code).upper()}_{NAME_SUFFIX}"
+
+
+def azure_output_container(client_code: str) -> str:
+    """ESH -> thrive-client-ecosoulhome, KNC -> thrive-client-kinetica."""
+    key = str(client_code).strip().upper()
+    return AZURE_OUTPUT_CONTAINERS.get(key, "")
+
+
+def azure_shipping_blob(country_code: str, suffix: str) -> str:
+    """
+    Azure blob name:
+      sanity_data/shipping_queue/{COUNTRY}_shipping_queue.parquet
+    """
+    code = normalize_country_code(country_code).upper()
+    ext = str(suffix).strip().lstrip(".")
+    return f"{AZURE_BLOB_FOLDER}/{code}_shipping_queue.{ext}"
 
 # =============================================================================
 # COLUMN DEFINITIONS — raw Amazon export → cleaned snake_case names
@@ -174,6 +197,29 @@ COL_RENAME = {
 
 # Parsed to YYYY-MM-DD strings after cleaning
 DATE_COLS = ["creating_date", "receiving_date", "shipped_date", "closed_date"]
+
+# Shipment lifecycle priority (higher = more advanced). CANCELLED/DELETED = 0 so they
+# never override a normal in-progress / completed status (CLOSED still wins at 7).
+SHIPMENT_STATUS_PRIORITY = {
+    "WORKING": 1,
+    "READY_TO_SHIP": 2,
+    "SHIPPED": 3,
+    "IN_TRANSIT": 4,
+    "CHECKED_IN": 5,
+    "RECEIVING": 6,
+    "CLOSED": 7,
+    "CANCELLED": 0,
+    "CANCELED": 0,  # US spelling
+    "DELETED": 0,
+}
+
+# Date columns used as tie-breakers when status priority is equal (most recent wins)
+STATUS_TIEBREAK_DATE_COLS = [
+    "closed_date",
+    "receiving_date",
+    "shipped_date",
+    "creating_date",
+]
 
 # =============================================================================
 # GEOGRAPHY — pipeline/CLI geos (SKU cleaning uses esh_sku_cleaning + local COGS)
@@ -537,6 +583,99 @@ def parse_dates(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _normalize_status_key(series: pd.Series) -> pd.Series:
+    """Case/whitespace-insensitive status key: 'In Transit' / 'in_transit' → IN_TRANSIT."""
+    return (
+        series.astype(str)
+        .str.strip()
+        .str.replace(r"[\-_]+", " ", regex=True)
+        .str.replace(r"\s+", " ", regex=True)
+        .str.strip()
+        .str.upper()
+        .str.replace(" ", "_", regex=False)
+        .replace({"NAN": "", "NONE": "", "NAT": "", "": ""})
+    )
+
+
+def _status_priority_series(status_keys: pd.Series) -> pd.Series:
+    """Map normalized status keys to lifecycle priority (unknown / null → -1)."""
+    return status_keys.map(SHIPMENT_STATUS_PRIORITY).fillna(-1).astype(int)
+
+
+def _status_tiebreak_timestamp(df: pd.DataFrame) -> pd.Series:
+    """
+    Latest valid date among closed → receiving → shipped → creating.
+    Missing / invalid dates become NaT and sort last when ascending=False.
+    """
+    parts: list[pd.Series] = []
+    for col in STATUS_TIEBREAK_DATE_COLS:
+        if col in df.columns:
+            cleaned = df[col].replace(["", "nan", "None", "NaT", "NaN"], None)
+            parts.append(pd.to_datetime(cleaned, errors="coerce"))
+    if not parts:
+        return pd.Series(pd.NaT, index=df.index)
+    stacked = pd.concat(parts, axis=1)
+    return stacked.max(axis=1)
+
+
+def keep_latest_shipment_status(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Keep one status *version* per shipment_id (all SKU rows of that version).
+
+    Selection:
+      1. Highest SHIPMENT_STATUS_PRIORITY (CLOSED=7; CANCELLED/DELETED=0).
+      2. On tie: most recent closed/receiving/shipped/creating date.
+      3. On remaining ties: last row (deterministic).
+
+    Does not aggregate quantities — retains the full selected source rows.
+    Multi-SKU shipments keep every SKU line for the winning status.
+    """
+    if df is None or df.empty:
+        return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+    if "shipment_id" not in df.columns or "shipment_status" not in df.columns:
+        return df
+
+    out = df.copy()
+    before = len(out)
+    out["_status_key"] = _normalize_status_key(out["shipment_status"])
+    out["_status_prio"] = _status_priority_series(out["_status_key"])
+    out["_tie_ts"] = _status_tiebreak_timestamp(out)
+
+    # Rank rows within each shipment; winner = highest prio, then latest date, then last
+    ranked = out.sort_values(
+        ["shipment_id", "_status_prio", "_tie_ts"],
+        ascending=[True, False, False],
+        kind="mergesort",  # stable → deterministic on full ties
+    )
+    winners = (
+        ranked.groupby("shipment_id", sort=False, as_index=False)
+        .first()
+        .loc[:, ["shipment_id", "_status_key"]]
+        .rename(columns={"_status_key": "_win_status_key"})
+    )
+    kept = ranked.merge(winners, on="shipment_id", how="inner")
+    kept = kept.loc[kept["_status_key"] == kept["_win_status_key"]].copy()
+
+    # Same shipment_id + sku (+ optional destination) under winning status: one row
+    dedupe_subset = [
+        c for c in ("shipment_id", "sku", "destination_fc") if c in kept.columns
+    ]
+    if dedupe_subset:
+        kept = kept.drop_duplicates(subset=dedupe_subset, keep="last")
+
+    kept = kept.drop(
+        columns=["_status_key", "_status_prio", "_tie_ts", "_win_status_key"],
+        errors="ignore",
+    )
+    after = len(kept)
+    if after != before:
+        print(
+            f"[process] Latest shipment status: {before:,} -> {after:,} rows "
+            f"(dropped {before - after:,} older-status duplicates)"
+        )
+    return kept.reset_index(drop=True)
+
+
 # =============================================================================
 # TRANSFORM — core shipping queue cleaning logic
 # =============================================================================
@@ -557,6 +696,7 @@ def process_shipping_queue(
       2. Normalize shipment_status to Title Case ("in_transit" → "In Transit").
       3. Recompute discrepancy only for Closed / Receiving statuses.
       4. Parse dates, strip trailing dashes from SKU, apply COGS mapping.
+      5. Keep latest shipment status per shipment_id (lifecycle priority).
     """
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
@@ -608,6 +748,7 @@ def process_shipping_queue(
         sku_mapping=sku_mapping,
     )
     main["platform"] = "amazon"
+    main = keep_latest_shipment_status(main)
     return main
 
 
@@ -617,12 +758,16 @@ def process_shipping_queue(
 
 
 def dedupe_keys(df: pd.DataFrame) -> list[str]:
-    """Stable row identity for append merges."""
+    """
+    Stable row identity for append merges.
+
+    shipment_status is intentionally excluded — status versions are collapsed by
+    keep_latest_shipment_status (lifecycle priority), not by string equality.
+    """
     candidates = [
         "shipment_id",
         "sku",
         "destination_fc",
-        "shipment_status",
         "creating_date",
     ]
     return [c for c in candidates if c in df.columns]
@@ -633,6 +778,7 @@ def save_local_csv(df: pd.DataFrame, output_path: str) -> pd.DataFrame:
     Write CSV locally. If file exists, append and dedupe (keep latest row).
 
     pd.concat — stack old + new rows.
+    keep_latest_shipment_status — one status version per shipment_id.
     drop_duplicates(subset=..., keep='last') — last run wins on conflicts.
     """
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
@@ -641,6 +787,8 @@ def save_local_csv(df: pd.DataFrame, output_path: str) -> pd.DataFrame:
         try:
             existing = pd.read_csv(output_path)
             combined = pd.concat([existing, df], ignore_index=True, sort=False)
+            # Collapse Shipped vs Closed (etc.) before identity dedupe
+            combined = keep_latest_shipment_status(combined)
             keys = dedupe_keys(combined)
             if keys:
                 combined = combined.drop_duplicates(subset=keys, keep="last")
@@ -651,7 +799,7 @@ def save_local_csv(df: pd.DataFrame, output_path: str) -> pd.DataFrame:
             print(f"[save] Append failed ({exc}); overwriting.")
             final_df = df
     else:
-        final_df = df
+        final_df = keep_latest_shipment_status(df)
 
     final_df.to_csv(output_path, index=False)
     return final_df
@@ -705,23 +853,24 @@ def upload_outputs_to_azure(
     client_code: str = CLIENT,
 ) -> list[str]:
     """
-    Upload cleaned queue to CONTAINER_NAME_ESH|KNC:
+    Upload cleaned queue:
 
-      sanity_data/shipping_queue/{COUNTRY_CODE}_amazon_shipping_queue.csv
-      sanity_data/shipping_queue/{COUNTRY_CODE}_amazon_shipping_queue.parquet
+      ESH: thrive-client-ecosoulhome
+      KNC: thrive-client-kinetica
+      sanity_data/shipping_queue/{COUNTRY}_shipping_queue.parquet
+      (CSV uses the same stem)
     """
     conn = azure_connection_string()
-    container = azure_container_for_client(client_code)
+    container = azure_output_container(client_code)
     if not conn:
         print("[upload] Skipped: missing AZURE_STORAGE_CONNECTION_STRING")
         return []
     if not container:
-        print(f"[upload] Skipped: missing CONTAINER_NAME_{client_code.upper()}")
+        print(f"[upload] Skipped: no Azure output container for client {client_code}")
         return []
 
-    stem = country_output_stem(country_code)
-    csv_blob = f"{AZURE_BLOB_FOLDER}/{stem}.csv"
-    pq_blob = f"{AZURE_BLOB_FOLDER}/{stem}.parquet"
+    csv_blob = azure_shipping_blob(country_code, "csv")
+    pq_blob = azure_shipping_blob(country_code, "parquet")
     upload_df = dataframe_with_client_id(df, client_code)
 
     bsc = BlobServiceClient.from_connection_string(conn)
@@ -838,9 +987,8 @@ def process_country(
 
     if upload_to_azure:
         print(
-            f"\n>>> STEP: [{cc}] upload CSV + parquet -> "
-            f"CONTAINER_NAME_{client}/{AZURE_BLOB_FOLDER}/"
-            f"{country_output_stem(cc)}.{{csv,parquet}}"
+            f"\n>>> STEP: [{cc}] upload -> "
+            f"{azure_output_container(client)}/{azure_shipping_blob(cc, 'parquet')}"
         )
         try:
             uploaded = upload_outputs_to_azure(
@@ -853,7 +1001,7 @@ def process_country(
             if not uploaded:
                 print(
                     f"{prefix} Azure upload produced no blobs "
-                    f"(check CONTAINER_NAME_{client})."
+                    f"(check connection string / container {azure_output_container(client)})."
                 )
         except Exception as exc:
             print(f"{prefix} Azure upload skipped: {type(exc).__name__}: {exc}")
@@ -946,15 +1094,12 @@ def _run_with_args(args: argparse.Namespace) -> list[str]:
         return []
 
     country_labels = ", ".join(cc.upper() for cc in selected)
-    azure_names = ", ".join(
-        f"{country_output_stem(cc)}.csv|.parquet" for cc in selected
-    )
+    azure_names = ", ".join(azure_shipping_blob(cc, "parquet") for cc in selected)
     print(f"Client : {client} ({cfg.client_name})")
     print(f"Countries: {country_labels}")
     print(f"Local output folder: {output_folder}")
     print(
-        f"Azure upload: CONTAINER_NAME_{client}/{AZURE_BLOB_FOLDER}/ "
-        f"[{azure_names}]"
+        f"Azure upload: {azure_output_container(client)}/ [{azure_names}]"
     )
 
     print("\n>>> STEP: process selected countries")

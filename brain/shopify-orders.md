@@ -28,15 +28,16 @@ KNC_SHOPIFY_IE_SALES_ROOT=.../Shopify/ie/sales
 ## Process (per geo, after all year CSVs appended)
 1. Select required columns
 2. Drop rows where `purchase_hour` is blank
-3. Qty / signed `total_sales` clean (keep refunds with qty=0 and sales&lt;0)
+3. Convert `quantity`, `total_sales`, and `aov` to numeric **before** the pivot (quantity is not rounded to an integer)
 4. Parse datetime → `purchase_date` / `year_month` / `purchase_time`
-5. SKU clean+map (`knc_sku_cleaning`, `source=shopify`); missing SKU → **`Not defined`** (not dropped)
-6. Pivot → pincode city/state → Shopify COGS merge; missing **`product_name` → `Not defined`**
-7. Print new SKUs present in orders but not in Shopify COGS (excludes `Not defined`)
+5. SKU clean+map (`knc_sku_cleaning`, `source=shopify`); missing SKU → **`Unknown`** (kept, not dropped)
+6. Pivot sums `quantity`, `total_sales`, and source `aov` → pincode city/state → Shopify COGS merge; missing **`product_name` → `Unknown`** (rows kept, including product name `Unknown`)
+7. Print new SKUs present in orders but not in Shopify COGS (excludes `Unknown`)
+8. After the pivot only, drop rows where `quantity == 0` **and** `total_sales == 0`
 
 ## Signed total_sales (refunds)
 Shopify refunds often have `Total sales < 0` with `Quantity ordered == 0`.
-ETL keeps rows where `quantity != 0` **or** `total_sales != 0` (never `abs()` on sales).
+Those rows stay through the pivot. A row is removed only after the pivot when both quantity and sales are 0 (never `abs()` on sales).
 
 ## COGS
 Local only:
@@ -53,7 +54,7 @@ sanity_data/KNC/orders/{GEO}_shopify_orders_database.csv
 Does **not** merge into Amazon `{GEO}_orders_database.*`. Schema matches Amazon orders columns (`platform=shopify`) plus `product_name`. Uses **`geography` only** (not a duplicate `country` column).
 
 ## Note
-Many blank SKUs collapse into one pivot key `Not defined` (qty/sales summed together).
+Many blank SKUs collapse into one pivot key `Unknown` (qty/sales summed together). Those rows are kept.
 
 ## Run
 ```bash

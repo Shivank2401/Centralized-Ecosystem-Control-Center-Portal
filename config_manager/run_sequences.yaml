@@ -78,3 +78,18 @@ sequences:
     - reserved
     - order
     - inventory_database
+  knc_replenishment_tracker:
+    label: KNC-Replenishment Tracker
+    clients:
+    - KNC
+    geos:
+    - US
+    - CA
+    - DE
+    - UK
+    - IE
+    - IN
+    - AE
+    reports:
+    - shipping_queue_report
+    - replenished_inventory

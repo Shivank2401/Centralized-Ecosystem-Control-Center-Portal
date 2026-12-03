@@ -7,10 +7,10 @@ Covers:
   - Pipeline (per geo after append):
       1) select required columns
       2) drop blank purchase_hour
-      3) qty/sales clean (keep signed refunds)
+      3) numeric qty / total_sales / aov (no integer rounding; no pre-pivot drop)
       4) datetime parse → year_month / purchase_date / time
-      5) SKU clean+map; missing SKU → "Not defined" (not dropped)
-      6) pivot → pincode → COGS merge; missing product_name → "Not defined"
+      5) SKU clean+map; missing SKU → "Unknown" (not dropped)
+      6) pivot → pincode → COGS merge; missing product_name → "Unknown" (kept)
       7) print new SKUs in orders but not in Shopify COGS
   - Market / vendor lists stay in geography.yaml (bookmark / sell_thru) —
     NOT applied as filters here
@@ -42,7 +42,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-import numpy as np
 import pandas as pd
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -84,8 +83,8 @@ MERGE_WITH_EXISTING = True
 APPLY_TRANSFORM = True
 
 PARQUET_NAME_SUFFIX = "shopify_orders_database"
-MISSING_SKU_LABEL = "Not defined"
-MISSING_PRODUCT_NAME_LABEL = "Not defined"
+MISSING_SKU_LABEL = "Unknown"
+MISSING_PRODUCT_NAME_LABEL = "Unknown"
 
 # Same schema as Amazon orders (platform = shopify) + product_name from COGS
 OUTPUT_COLUMNS = [
@@ -471,7 +470,7 @@ def _print_new_skus_vs_cogs(
     client: str,
     geography_code: str,
 ) -> List[str]:
-    """Print SKUs present in orders but missing from Shopify COGS (excl. Not defined)."""
+    """Print SKUs present in orders but missing from Shopify COGS (excl. Unknown)."""
     tag = f"[{client}] [{geography_code}]"
     if orders_df.empty or "sku" not in orders_df.columns:
         print(f"  {tag} new SKU check: no order rows")
@@ -525,10 +524,11 @@ def transform_geography_shopify_orders(
 
       1. select required columns
       2. drop blank purchase_hour
-      3. qty / signed total_sales clean
+      3. numeric qty / total_sales / aov (no integer round; no row drop)
       4. datetime fields
-      5. SKU clean+map; missing → Not defined
-      6. pivot + pincode + COGS; missing product_name → Not defined
+      5. SKU clean+map; missing → Unknown (kept)
+      6. pivot + pincode + COGS; missing product_name → Unknown (kept)
+      7. after pivot, drop only when quantity == 0 and total_sales == 0
       7. print new SKUs vs COGS
     """
     if raw_df.empty:
@@ -560,20 +560,17 @@ def transform_geography_shopify_orders(
             f"vendors={list(geo_cfg.vendors)})"
         )
 
-    # --- 3) Qty / signed sales ---
-    df["quantity"] = (
-        pd.to_numeric(df["quantity"], errors="coerce").fillna(0).round(0).astype(int)
-    )
+    # --- 3) Numeric conversion before pivot (quantity stays numeric, not int) ---
+    df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(0)
     df["total_sales"] = pd.to_numeric(df["total_sales"], errors="coerce").fillna(0.0)
-    before = len(df)
-    df = df[(df["quantity"] != 0) | (df["total_sales"] != 0)].copy()
+    if "aov" not in df.columns:
+        df["aov"] = 0.0
+    df["aov"] = pd.to_numeric(df["aov"], errors="coerce").fillna(0.0)
     neg_sales = int((df["total_sales"] < 0).sum())
     print(
-        f"  [3] keep qty!=0 or sales!=0: {len(df):,} / {before:,} "
-        f"(negative total_sales rows={neg_sales:,})"
+        f"  [3] numeric qty / total_sales / aov before pivot: {len(df):,} rows "
+        f"(negative total_sales rows={neg_sales:,}; zero-row filter is after pivot)"
     )
-    if df.empty:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS)
 
     # --- 4) Datetime from purchase_hour ---
     purchase_dt = _parse_purchase_dt(df["purchase_hour"])
@@ -592,8 +589,8 @@ def transform_geography_shopify_orders(
     df["purchase_time"] = df["_purchase_dt"].dt.strftime("%H:%M")
     df = df.drop(columns=["_purchase_dt"])
 
-    # --- 5) SKU clean + map; fill missing with Not defined (do not drop) ---
-    print("  [5] SKU clean via knc_sku_cleaning(source='shopify'); missing -> Not defined")
+    # --- 5) SKU clean + map; fill missing with Unknown and keep those rows ---
+    print("  [5] SKU clean via knc_sku_cleaning(source='shopify'); missing -> Unknown (kept)")
     df = knc_sku_cleaning.clean_sku_column(
         df,
         sku_column="sku",
@@ -604,7 +601,7 @@ def transform_geography_shopify_orders(
     missing_sku = _is_blank_series(df["sku"])
     filled = int(missing_sku.sum())
     df.loc[missing_sku, "sku"] = MISSING_SKU_LABEL
-    print(f"  [5] SKUs filled as '{MISSING_SKU_LABEL}': {filled:,}")
+    print(f"  [5] SKUs filled as '{MISSING_SKU_LABEL}' (not dropped): {filled:,}")
 
     if "order_id" in df.columns:
         df["order_id"] = (
@@ -631,7 +628,13 @@ def transform_geography_shopify_orders(
             df[col] = "UNKNOWN"
     df[group_cols] = df[group_cols].fillna("UNKNOWN")
 
-    pivoted = (df.pivot_table(index=group_cols,values=["quantity", "total_sales"],aggfunc="sum",).reset_index())
+    pivoted = (
+        df.pivot_table(
+            index=group_cols,
+            values=["quantity", "total_sales", "aov"],
+            aggfunc="sum",
+        ).reset_index()
+    )
     print(f"  pivot rows: {len(pivoted):,}")
 
     pivoted = attach_shopify_city_state(code, pivoted)
@@ -644,7 +647,7 @@ def transform_geography_shopify_orders(
     if "pincode_new" not in pivoted.columns:
         pivoted["pincode_new"] = pivoted.get("pincode")
 
-    # --- 6) COGS merge; missing product_name → Not defined ---
+    # --- 6) COGS merge; missing product_name → Unknown (rows are kept) ---
     cogs = pd.DataFrame(columns=["sku", "product_name"])
     try:
         cogs = load_shopify_cogs(code)
@@ -662,13 +665,13 @@ def transform_geography_shopify_orders(
         pivoted["product_name"] = pd.NA
     name_blank = _is_blank_series(pivoted["product_name"])
     pivoted.loc[name_blank, "product_name"] = MISSING_PRODUCT_NAME_LABEL
-    # Explicit: unmatched / Not defined SKU → Not defined product name
+    # Unmatched SKU → Unknown product name. Do not drop Unknown product names.
     pivoted.loc[
         pivoted["sku"].astype(str).str.strip().str.lower() == MISSING_SKU_LABEL.lower(),
         "product_name",
     ] = MISSING_PRODUCT_NAME_LABEL
     print(
-        f"  [6] product_name filled as '{MISSING_PRODUCT_NAME_LABEL}': "
+        f"  [6] product_name filled as '{MISSING_PRODUCT_NAME_LABEL}' (kept): "
         f"{int(name_blank.sum()):,}"
     )
 
@@ -681,25 +684,22 @@ def transform_geography_shopify_orders(
         geography_code=code,
     )
 
-    aov_df = (
-        pivoted.groupby("year_month", as_index=False)
-        .agg(unique_orders=("order_id", "nunique"), month_sales=("total_sales", "sum"))
-    )
-    aov_df["aov"] = (
-        aov_df["month_sales"] / aov_df["unique_orders"].replace(0, np.nan)
-    ).round(2)
-    pivoted = pivoted.merge(aov_df[["year_month", "aov"]], on="year_month", how="left")
-
     pivoted["client"] = cfg.client_code
     pivoted["geography"] = code
     pivoted["platform"] = "shopify"
     pivoted["currency"] = geo_cfg.currency
 
+    # Zero-row filter only after pivot: drop when both quantity and sales are 0.
+    before = len(pivoted)
     pivoted["quantity"] = pd.to_numeric(pivoted["quantity"], errors="coerce").fillna(0)
     pivoted["total_sales"] = pd.to_numeric(pivoted["total_sales"], errors="coerce").fillna(0.0)
+    pivoted["aov"] = pd.to_numeric(pivoted["aov"], errors="coerce").fillna(0.0)
     pivoted = pivoted[
         (pivoted["quantity"] != 0) | (pivoted["total_sales"] != 0)
     ].copy()
+    print(
+        f"  [8] drop qty==0 and sales==0 after pivot: {len(pivoted):,} / {before:,}"
+    )
 
     keep = [c for c in OUTPUT_COLUMNS if c in pivoted.columns]
     return pivoted.loc[:, keep].reset_index(drop=True)
@@ -863,7 +863,7 @@ def build_shopify_orders_dataframe(
         if apply_transform and not raw_df.empty:
             print(
                 "\n>>> STEP: transform per geo "
-                "(select cols -> drop blank hour -> SKU Not defined -> COGS -> new SKUs)"
+                "(select cols -> drop blank hour -> SKU Unknown kept -> COGS -> new SKUs)"
             )
             frames: List[pd.DataFrame] = []
             for geography, geo_df in raw_df.groupby("geography", sort=True):
@@ -902,7 +902,7 @@ def build_shopify_orders_dataframe(
             master_df = _filter_df_to_geos(master_df, target_geos)
 
         if not master_df.empty:
-            print("\n>>> STEP: new SKU check vs Shopify COGS (exclude 'Not defined')")
+            print("\n>>> STEP: new SKU check vs Shopify COGS (exclude 'Unknown')")
             check_df = master_df[
                 master_df["sku"].astype(str).str.strip().str.lower()
                 != MISSING_SKU_LABEL.lower()

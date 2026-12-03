@@ -87,7 +87,7 @@ Centralized Ecosystem Portal/
 │   ├── want_to_update/           # esh_cogs / knc_cogs / pincode / invalid_skus
 │   ├── utility_codes/            # MySQL import / image names / JSON→CSV / Azure upload
 │   ├── atros_code/               # KNC pnl / ads / decomposition
-│   ├── requirement_specific/     # vector_report_amazon / vector_report_shopify / emami_report / SC_inventory
+│   ├── requirement_specific/     # vector_report_amazon / vector_report_shopify / emami_report / SC_inventory / replenished_inventory_qty
 │   ├── shipping_queue/           # shipping_queue_report (ESH+KNC CLIENT_CONFIGS); legacy esh_/knc_ wrappers
 │   ├── awd_fees/ / mbr_report/   # packages (register in report.yaml when ready)
 │   └── item_master/              # (if present) Azure item-master CRUD
@@ -182,7 +182,7 @@ How do you want to run?
 **1 — Run a saved sequence**  
 Pick a named sequence from `config_manager/run_sequences.yaml`.
 
-**2 — Create / manage sequences**
+**2 — Create / manage sequences**  
 - Create: clients → geographies → multi-stage report order → save (optionally run now)
 - **Modify**: pick a saved sequence → add/edit reports, change clients/geos, rename → save
 - Delete: remove a saved sequence
@@ -278,6 +278,7 @@ Default root: `Centralized Ecosystem Portal/sanity_data/`
 | `mbr_report` | `{CLIENT}/mbr/` | `{GEO}_amazon_mbr_sku.parquet|.csv` + `{GEO}_amazon_mbr_material.parquet|.csv` |
 | `vector_report_amazon` | `{CLIENT}/vector_report_amazon/` | `{geo}_{platform}_inventory_report.*` |
 | `vector_report_shopify` | `{CLIENT}/vector_report/` | `{geo}_shopify_inventory_report.*` (KNC UK/IE) |
+| `replenished_inventory` | `KNC/replenished_inventory/` | `{GEO}_replenished_inventory_tracker.parquet|.csv` |
 | `emami_report` | `EMM/…` | Excel + CSV masters (see Emami brain note) |
 | `pnl_report` / `ad_sales_report` / `decomposition_chart` | `KNC/pnl|ads|decomposition_chart/` | per-geo + `final_*` |
 | retail / Walmart | local Excel/CSV + Azure | see retail scripts |

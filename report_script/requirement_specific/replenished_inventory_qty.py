@@ -1,0 +1,730 @@
+"""
+KNC Amazon replenished-inventory tracker (geo-wise).
+
+Notebook source: report_script/requirement_specific/replenished_inventory_qty.ipynb
+(UK prototype). This script runs the same ETL for every KNC Amazon geography
+(UK, DE, AE). Shopify-only geos such as IE are skipped.
+
+Inputs (Amazon):
+  - Local COGS: cogs/knc/{geo}_amazon_cogs.parquet
+  - Shipping queue: Azure sanity_data/shipping_queue/{GEO}_shipping_queue.parquet
+    (fallback: sanity_data/KNC/shipping_queue/{GEO}_amazon_shipping_queue.parquet)
+  - Inventory: Azure sanity_data/inventory/overall_inventory_database.parquet
+    (fallback: sanity_data/KNC/inventory_database/{GEO}_amazon_inventory_database.parquet)
+  - Orders: Azure sanity_data/orders/overall_orders_database.parquet
+    (fallback: sanity_data/KNC/orders/{GEO}_amazon_orders_database.parquet)
+
+Outputs:
+  - Local: sanity_data/KNC/replenished_inventory/{GEO}_replenished_inventory_tracker.parquet|.csv
+  - Azure: thrive-client-kinetica /
+      sanity_data/datahive/{GEO}_replenished_inventory_tracker.parquet
+
+Connection string comes from .env (AZURE_STORAGE_CONNECTION_STRING). Do not hardcode keys.
+
+Style: step-by-step prints (>>> STEP). Notebook formulas preserved.
+
+Run:
+    python report_script/requirement_specific/replenished_inventory_qty.py
+    python report_script/requirement_specific/replenished_inventory_qty.py --geos UK,DE,AE
+    python report_script/requirement_specific/replenished_inventory_qty.py --no-azure
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import sys
+from pathlib import Path
+from typing import List, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from config_manager import cogs_local, layouts, paths as cfg_paths
+from config_manager.report_helpers import print_script_completed
+from report_script.amazon_reports.azure_parquet_upload import azure_connection_string
+from report_script.amazon_reports.run_logs import ReportRunLog
+
+
+# =============================================================================
+# Run knobs
+# =============================================================================
+
+CLIENT = "KNC"
+PROCESS_GEOS: Optional[List[str]] = None
+SAVE_OUTPUT = True
+UPLOAD_TO_AZURE = True
+
+AZURE_CONTAINER = "thrive-client-kinetica"
+AZURE_BLOB_FOLDER = "sanity_data/datahive"
+OUTPUT_SUBDIR = "replenished_inventory"
+FILE_STEM = "replenished_inventory_tracker"
+
+LEAD_TIME_DAYS = 14
+TARGET_DOS = 60
+
+INVENTORY_BLOB = "sanity_data/inventory/overall_inventory_database.parquet"
+ORDERS_BLOB = "sanity_data/orders/overall_orders_database.parquet"
+
+COGS_COLS = [
+    "sku",
+    "asin",
+    "country",
+    "channel",
+    "amazon_selling_price",
+    "case_value",
+    "units_per_pallet",
+]
+SHIPPING_COLS = [
+    "shipment_id",
+    "shipment_status",
+    "receiving_date",
+    "sku",
+    "total_received_quantity",
+    "platform",
+    "country",
+]
+INVENTORY_COLS = [
+    "date",
+    "sku",
+    "asin",
+    "product_category",
+    "afn_fulfillable_quantity",
+    "fc_transfer",
+    "afn_fc_transfer_quantity",
+    "amazon_reserved",
+    "afn_reserved_quantity",
+    "country",
+    "geography",
+    "platform",
+]
+ORDERS_COLS = [
+    "year_month",
+    "purchase_date",
+    "sku",
+    "quantity",
+    "country",
+    "geography",
+    "platform",
+]
+
+PREFERRED_COLS = [
+    "country",
+    "platform",
+    "date",
+    "product_category",
+    "asin",
+    "sku",
+    "amazon_selling_price",
+    "afn_fulfillable_quantity",
+    "fc_transfer",
+    "amazon_reserved",
+    "amazon_sellable",
+    "dos",
+    "stock_status",
+    "total_receiving_qty",
+    "qty_sold_7days",
+    "qty_sold_14days",
+    "qty_sold_30days",
+    "daily_run_rate_7days",
+    "daily_run_rate_14days",
+    "daily_run_rate_30days",
+    "WARR",
+    "sellable_with_inbound",
+    "lead_time_adjusted_inventory",
+    "lead_time_adjusted_dos",
+    "estimated_shipment_qty",
+    "case_value",
+    "units_per_pallet",
+]
+
+COUNTRY_ALIASES = {
+    "UK": {"UK", "GB", "UNITED KINGDOM"},
+    "DE": {"DE", "GERMANY"},
+    "AE": {"AE", "UAE", "UNITED ARAB EMIRATES"},
+    "IE": {"IE", "IRELAND"},
+}
+
+
+# =============================================================================
+# Geography
+# =============================================================================
+
+def amazon_geos(geos: Optional[Sequence[str]] = None) -> List[str]:
+    """KNC Amazon geos from geography.yaml. Shopify-only geos (IE) are skipped."""
+    allowed = layouts.geos_with_channel(CLIENT, "amazon")
+    if geos:
+        wanted = [str(g).strip().upper() for g in geos if str(g).strip()]
+        selected = [g for g in wanted if g in allowed]
+        skipped = [g for g in wanted if g not in allowed]
+        if skipped:
+            print(
+                f"[WARN] [{CLIENT}] geos without Amazon channel skipped: "
+                f"{', '.join(skipped)}"
+            )
+        return selected or allowed
+    return allowed
+
+
+def output_dir() -> Path:
+    return cfg_paths.sanity_data_root() / CLIENT / OUTPUT_SUBDIR
+
+
+def azure_blob_name(geo: str) -> str:
+    """sanity_data/datahive/{GEO}_replenished_inventory_tracker.parquet"""
+    return f"{AZURE_BLOB_FOLDER}/{str(geo).strip().upper()}_{FILE_STEM}.parquet"
+
+
+# =============================================================================
+# IO
+# =============================================================================
+
+def _existing_columns(path: Path) -> List[str]:
+    import pyarrow.parquet as pq
+
+    return list(pq.ParquetFile(path).schema_arrow.names)
+
+
+def read_parquet_columns(source, columns: Sequence[str]) -> pd.DataFrame:
+    """Read a local path or bytes-like parquet, keeping only columns that exist."""
+    if isinstance(source, (bytes, bytearray)):
+        source = io.BytesIO(source)
+    if isinstance(source, Path):
+        available = set(_existing_columns(source))
+        keep = [c for c in columns if c in available]
+        if not keep:
+            return pd.DataFrame()
+        return pd.read_parquet(source, columns=keep)
+    frame = pd.read_parquet(source)
+    keep = [c for c in columns if c in frame.columns]
+    if not keep:
+        return pd.DataFrame()
+    return frame.loc[:, keep].copy()
+
+
+def download_azure_parquet(blob_name: str, columns: Sequence[str]) -> pd.DataFrame:
+    """Download one parquet from thrive-client-kinetica. Empty frame if missing."""
+    conn = azure_connection_string()
+    if not conn:
+        print(f"  [azure] no connection string; skip {blob_name}")
+        return pd.DataFrame()
+    from azure.storage.blob import BlobServiceClient
+
+    print(f"  [azure] read {AZURE_CONTAINER}/{blob_name}")
+    try:
+        client = BlobServiceClient.from_connection_string(conn)
+        blob = client.get_blob_client(container=AZURE_CONTAINER, blob=blob_name)
+        raw = blob.download_blob().readall()
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [azure] {blob_name} unavailable: {type(exc).__name__}: {exc}")
+        return pd.DataFrame()
+    if not raw:
+        print(f"  [azure] {blob_name} is empty")
+        return pd.DataFrame()
+    frame = read_parquet_columns(raw, columns)
+    print(f"  [azure] {blob_name} -> {len(frame):,} rows")
+    return frame
+
+
+def _country_series(df: pd.DataFrame) -> pd.Series:
+    if "country" in df.columns:
+        return df["country"].astype(str).str.strip().str.upper()
+    if "geography" in df.columns:
+        return df["geography"].astype(str).str.strip().str.upper()
+    return pd.Series("", index=df.index)
+
+
+def _filter_geo(df: pd.DataFrame, geo: str) -> pd.DataFrame:
+    if df.empty:
+        return df
+    aliases = COUNTRY_ALIASES.get(geo.upper(), {geo.upper()})
+    country = _country_series(df)
+    out = df.loc[country.isin(aliases)].copy()
+    out["country"] = geo.upper()
+    if "platform" in out.columns:
+        plat = out["platform"].astype(str).str.strip().str.lower()
+        out = out.loc[plat.isin({"amazon", "nan", "none", ""}) | plat.isna()].copy()
+    out["platform"] = "amazon"
+    return out
+
+
+def load_cogs(geo: str) -> pd.DataFrame:
+    print(f"\n>>> STEP: [{geo}] load Amazon COGS")
+    frame = cogs_local.load_cogs_frames(
+        CLIENT,
+        geos=[geo],
+        channel="amazon",
+        columns=COGS_COLS,
+    )
+    if frame.empty:
+        print(f"  [{geo}] COGS empty")
+        return frame
+    frame = frame.rename(columns={"channel": "platform"})
+    frame["country"] = geo.upper()
+    frame["platform"] = "amazon"
+    frame["sku"] = frame["sku"].astype(str).str.strip()
+    if "asin" in frame.columns:
+        frame["asin"] = frame["asin"].astype(str).str.strip()
+    print(f"  [{geo}] COGS rows={len(frame):,}")
+    return frame
+
+
+def load_shipping(geo: str) -> pd.DataFrame:
+    print(f"\n>>> STEP: [{geo}] load shipping queue (Receiving only)")
+    blob = f"sanity_data/shipping_queue/{geo.upper()}_shipping_queue.parquet"
+    frame = download_azure_parquet(blob, SHIPPING_COLS)
+    if frame.empty:
+        local = (
+            cfg_paths.sanity_data_root()
+            / CLIENT
+            / "shipping_queue"
+            / f"{geo.upper()}_amazon_shipping_queue.parquet"
+        )
+        print(f"  [{geo}] local shipping fallback -> {local.name}")
+        if local.is_file():
+            frame = read_parquet_columns(local, SHIPPING_COLS)
+    if frame.empty:
+        print(f"  [{geo}] shipping queue empty")
+        return frame
+    frame = _filter_geo(frame, geo)
+    if "shipment_status" in frame.columns:
+        status = frame["shipment_status"].astype(str).str.strip().str.lower()
+        frame = frame.loc[status.eq("receiving")].copy()
+    print(f"  [{geo}] Receiving rows={len(frame):,}")
+    return frame
+
+
+def pivot_shipping(shipping: pd.DataFrame, geo: str) -> pd.DataFrame:
+    """Notebook: received qty by receiving_date, plus total_receiving_qty."""
+    empty = pd.DataFrame(
+        columns=["sku", "country", "platform", "total_receiving_qty"]
+    )
+    if shipping.empty or "sku" not in shipping.columns:
+        return empty
+    work = shipping.copy()
+    work["receiving_date"] = pd.to_datetime(work["receiving_date"], errors="coerce")
+    work = work.dropna(subset=["receiving_date", "sku"])
+    if work.empty:
+        return empty
+    work["receiving_date"] = work["receiving_date"].dt.strftime("%Y-%m-%d")
+    work["total_received_quantity"] = pd.to_numeric(
+        work["total_received_quantity"], errors="coerce"
+    ).fillna(0)
+    work["sku"] = work["sku"].astype(str).str.strip()
+    pivoted = pd.pivot_table(
+        work,
+        index=["sku", "country", "platform"],
+        columns="receiving_date",
+        values="total_received_quantity",
+        aggfunc="sum",
+        fill_value=0,
+    ).reset_index()
+    pivoted.columns.name = None
+    date_cols = [c for c in pivoted.columns if c not in {"sku", "country", "platform"}]
+    pivoted["total_receiving_qty"] = pivoted[date_cols].sum(axis=1) if date_cols else 0
+    pivoted.insert(3, "total_receiving_qty", pivoted.pop("total_receiving_qty"))
+    pivoted["country"] = geo.upper()
+    pivoted["platform"] = "amazon"
+    print(f"  [{geo}] shipping pivot rows={len(pivoted):,} date cols={len(date_cols)}")
+    return pivoted
+
+
+def load_inventory(geo: str) -> pd.DataFrame:
+    print(f"\n>>> STEP: [{geo}] load inventory")
+    frame = download_azure_parquet(INVENTORY_BLOB, INVENTORY_COLS)
+    if frame.empty:
+        local = (
+            cfg_paths.sanity_data_root()
+            / CLIENT
+            / "inventory_database"
+            / f"{geo.upper()}_amazon_inventory_database.parquet"
+        )
+        print(f"  [{geo}] local inventory fallback -> {local.name}")
+        if local.is_file():
+            frame = read_parquet_columns(local, INVENTORY_COLS)
+    if frame.empty:
+        print(f"  [{geo}] inventory empty")
+        return frame
+    frame = _filter_geo(frame, geo)
+    if "fc_transfer" not in frame.columns and "afn_fc_transfer_quantity" in frame.columns:
+        frame["fc_transfer"] = frame["afn_fc_transfer_quantity"]
+    if "amazon_reserved" not in frame.columns and "afn_reserved_quantity" in frame.columns:
+        frame["amazon_reserved"] = frame["afn_reserved_quantity"]
+    for col in ("afn_fulfillable_quantity", "fc_transfer", "amazon_reserved"):
+        if col not in frame.columns:
+            frame[col] = 0
+        frame[col] = pd.to_numeric(frame[col], errors="coerce").fillna(0)
+    if "date" in frame.columns:
+        frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+        latest = frame["date"].max()
+        frame = frame.loc[frame["date"].eq(latest)].copy()
+        print(f"  [{geo}] inventory snapshot date={latest} rows={len(frame):,}")
+    frame["sku"] = frame["sku"].astype(str).str.strip()
+    if "asin" not in frame.columns:
+        frame["asin"] = ""
+    if "product_category" not in frame.columns:
+        frame["product_category"] = ""
+    return frame
+
+
+def load_rolling_sales(geo: str) -> pd.DataFrame:
+    print(f"\n>>> STEP: [{geo}] load orders (current + previous month, rolling 7/14/30)")
+    frame = download_azure_parquet(ORDERS_BLOB, ORDERS_COLS)
+    if frame.empty:
+        local = (
+            cfg_paths.sanity_data_root()
+            / CLIENT
+            / "orders"
+            / f"{geo.upper()}_amazon_orders_database.parquet"
+        )
+        print(f"  [{geo}] local orders fallback -> {local.name}")
+        if local.is_file():
+            frame = read_parquet_columns(local, ORDERS_COLS)
+    empty = pd.DataFrame(
+        columns=[
+            "sku",
+            "country",
+            "platform",
+            "qty_sold_7days",
+            "qty_sold_14days",
+            "qty_sold_30days",
+        ]
+    )
+    if frame.empty:
+        print(f"  [{geo}] orders empty")
+        return empty
+
+    frame = _filter_geo(frame, geo)
+    if "year_month" in frame.columns:
+        current_month = pd.Timestamp.today().strftime("%Y-%m")
+        last_month = (pd.Timestamp.today() - pd.DateOffset(months=1)).strftime("%Y-%m")
+        ym = frame["year_month"].astype(str).str.slice(0, 7)
+        frame = frame.loc[ym.isin([last_month, current_month])].copy()
+        print(f"  [{geo}] months {last_month}, {current_month} -> {len(frame):,} rows")
+    if frame.empty or "purchase_date" not in frame.columns:
+        return empty
+
+    frame["purchase_date"] = pd.to_datetime(frame["purchase_date"], errors="coerce")
+    frame["quantity"] = pd.to_numeric(frame["quantity"], errors="coerce").fillna(0)
+    frame = frame.dropna(subset=["purchase_date"])
+    if frame.empty:
+        return empty
+
+    reference_date = frame["purchase_date"].max()
+    last_7 = reference_date - pd.Timedelta(days=7)
+    last_14 = reference_date - pd.Timedelta(days=14)
+    last_30 = reference_date - pd.Timedelta(days=30)
+    frame["qty_7days"] = frame["quantity"].where(
+        frame["purchase_date"].between(last_7, reference_date), 0
+    )
+    frame["qty_14days"] = frame["quantity"].where(
+        frame["purchase_date"].between(last_14, reference_date), 0
+    )
+    frame["qty_30days"] = frame["quantity"].where(
+        frame["purchase_date"].between(last_30, reference_date), 0
+    )
+    frame["sku"] = frame["sku"].astype(str).str.strip()
+    rolling = (
+        frame.groupby(["sku", "country", "platform"], as_index=False)
+        .agg(
+            qty_sold_7days=("qty_7days", "sum"),
+            qty_sold_14days=("qty_14days", "sum"),
+            qty_sold_30days=("qty_30days", "sum"),
+        )
+    )
+    print(
+        f"  [{geo}] reference={reference_date.date()} "
+        f"7d from {last_7.date()} 14d from {last_14.date()} 30d from {last_30.date()} "
+        f"sku rows={len(rolling):,}"
+    )
+    return rolling
+
+
+# =============================================================================
+# Transform (notebook cells)
+# =============================================================================
+
+def _fill_numeric(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_numeric_dtype(out[col]):
+            out[col] = out[col].fillna(0)
+    return out
+
+
+def build_geography_tracker(geo: str) -> pd.DataFrame:
+    """One geography: inventory x rolling sales x COGS x receiving shipments."""
+    inventory = load_inventory(geo)
+    if inventory.empty:
+        print(f"[{CLIENT}] [{geo}] skip — inventory is required and empty")
+        return pd.DataFrame()
+
+    sales = load_rolling_sales(geo)
+    cogs = load_cogs(geo)
+    shipping = pivot_shipping(load_shipping(geo), geo)
+
+    print(f"\n>>> STEP: [{geo}] merge inventory x rolling sales")
+    main = pd.merge(
+        inventory,
+        sales,
+        on=["sku", "country", "platform"],
+        how="left",
+    )
+    main = _fill_numeric(main)
+    main["amazon_sellable"] = (
+        main["afn_fulfillable_quantity"] + main["amazon_reserved"] + main["fc_transfer"]
+    )
+
+    print(f">>> STEP: [{geo}] merge COGS")
+    if not cogs.empty:
+        join_keys = ["sku", "country", "platform"]
+        if (
+            "asin" in main.columns
+            and "asin" in cogs.columns
+            and main["asin"].astype(str).str.strip().ne("").any()
+        ):
+            join_keys = ["sku", "asin", "country", "platform"]
+        cogs_keep = [
+            c
+            for c in (
+                *join_keys,
+                "amazon_selling_price",
+                "case_value",
+                "units_per_pallet",
+            )
+            if c in cogs.columns
+        ]
+        main = pd.merge(main, cogs.loc[:, cogs_keep], on=join_keys, how="left")
+        main = _fill_numeric(main)
+    for col in ("amazon_selling_price", "case_value", "units_per_pallet"):
+        if col not in main.columns:
+            main[col] = 0
+
+    print(f">>> STEP: [{geo}] daily run rate / DOS / stock status")
+    for col in ("qty_sold_7days", "qty_sold_14days", "qty_sold_30days"):
+        if col not in main.columns:
+            main[col] = 0
+    main["daily_run_rate_7days"] = main["qty_sold_7days"] / 7
+    main["daily_run_rate_14days"] = main["qty_sold_14days"] / 14
+    main["daily_run_rate_30days"] = main["qty_sold_30days"] / 30
+    main["WARR"] = (
+        main["daily_run_rate_7days"]
+        + main["daily_run_rate_14days"]
+        + main["daily_run_rate_30days"]
+    ) / 3
+    main["dos"] = np.where(
+        (main["WARR"] == 0) | (main["amazon_sellable"] == 0),
+        0,
+        main["amazon_sellable"] / main["WARR"],
+    )
+    main["stock_status"] = np.where(
+        main["dos"] <= 30,
+        "Understock",
+        np.where(main["dos"] > 60, "Overstock", "Healthy"),
+    )
+
+    print(f">>> STEP: [{geo}] merge receiving shipments")
+    if "total_receiving_qty" not in shipping.columns:
+        shipping["total_receiving_qty"] = 0
+    main = pd.merge(
+        main,
+        shipping,
+        on=["sku", "country", "platform"],
+        how="left",
+    )
+    main = _fill_numeric(main)
+    if "total_receiving_qty" not in main.columns:
+        main["total_receiving_qty"] = 0
+
+    print(f">>> STEP: [{geo}] lead-time DOS and estimated shipment qty")
+    main["sellable_with_inbound"] = main["total_receiving_qty"] + main["amazon_sellable"]
+    main["lead_time_adjusted_inventory"] = np.where(
+        main["sellable_with_inbound"] == 0,
+        0,
+        main["sellable_with_inbound"] - (LEAD_TIME_DAYS * main["daily_run_rate_30days"]),
+    )
+    main["lead_time_adjusted_dos"] = (
+        main["lead_time_adjusted_inventory"] / main["daily_run_rate_30days"]
+    ).replace([np.inf, -np.inf], 0).fillna(0)
+    main["estimated_shipment_qty"] = (
+        (TARGET_DOS - main["lead_time_adjusted_dos"]) * main["daily_run_rate_30days"]
+    ).clip(lower=0)
+
+    main["country"] = geo.upper()
+    main["platform"] = "amazon"
+    main["client"] = CLIENT
+
+    date_cols = [
+        c
+        for c in main.columns
+        if isinstance(c, str) and len(c) == 10 and c[4] == "-" and c[7] == "-"
+    ]
+    preferred = [c for c in PREFERRED_COLS if c in main.columns]
+    other = [
+        c
+        for c in main.columns
+        if c not in preferred and c not in date_cols
+    ]
+    main = main.loc[:, preferred + other + date_cols]
+    print(f"[{CLIENT}] [{geo}] tracker rows={len(main):,} cols={len(main.columns)}")
+    return main.reset_index(drop=True)
+
+
+# =============================================================================
+# Save / upload
+# =============================================================================
+
+def save_geography_outputs(df: pd.DataFrame, folder: Path) -> List[Path]:
+    if df.empty or "country" not in df.columns:
+        print("[WARN] Nothing to save")
+        return []
+    folder.mkdir(parents=True, exist_ok=True)
+    saved: List[Path] = []
+    print(f"\n>>> STEP: save local replenished inventory -> {folder}")
+    for geo, geo_df in df.groupby("country", sort=True):
+        code = str(geo).upper()
+        parquet_path = folder / f"{code}_{FILE_STEM}.parquet"
+        csv_path = folder / f"{code}_{FILE_STEM}.csv"
+        geo_df.to_parquet(parquet_path, index=False)
+        geo_df.to_csv(csv_path, index=False)
+        saved.extend([parquet_path, csv_path])
+        print(f"  [{code}] {len(geo_df):,} rows -> {parquet_path.name}, {csv_path.name}")
+    return saved
+
+
+def upload_trackers(parquet_paths: Sequence[Path]) -> List[str]:
+    conn = azure_connection_string()
+    if not conn:
+        print("[azure] Skipped upload: missing AZURE_STORAGE_CONNECTION_STRING")
+        return []
+    from azure.storage.blob import BlobServiceClient, ContentSettings
+
+    client = BlobServiceClient.from_connection_string(conn)
+    container = client.get_container_client(AZURE_CONTAINER)
+    uploaded: List[str] = []
+    print(f"\n>>> STEP: upload parquet -> {AZURE_CONTAINER}/{AZURE_BLOB_FOLDER}/")
+    for path in parquet_paths:
+        path = Path(path)
+        if path.suffix.lower() != ".parquet" or not path.is_file():
+            continue
+        geo = path.name.split("_", 1)[0].upper()
+        blob_name = azure_blob_name(geo)
+        with path.open("rb") as handle:
+            container.get_blob_client(blob_name).upload_blob(
+                handle,
+                overwrite=True,
+                content_settings=ContentSettings(content_type="application/octet-stream"),
+            )
+        uploaded.append(f"{AZURE_CONTAINER}/{blob_name}")
+        print(f"  [ok] {path.name} -> {AZURE_CONTAINER}/{blob_name}")
+    return uploaded
+
+
+# =============================================================================
+# Build / CLI
+# =============================================================================
+
+def build_replenished_inventory(
+    *,
+    geos: Optional[Sequence[str]] = None,
+    save_output: bool = SAVE_OUTPUT,
+    upload_to_azure: bool = UPLOAD_TO_AZURE,
+) -> pd.DataFrame:
+    selected = amazon_geos(PROCESS_GEOS if geos is None else geos)
+    folder = output_dir()
+    print("=" * 60)
+    print(f"Client : {CLIENT}")
+    print(f"Script : {Path(__file__).resolve()}")
+    print(f"Geos   : {selected}")
+    print(f"Output : {folder}")
+    print(f"Azure  : {AZURE_CONTAINER}/{AZURE_BLOB_FOLDER}/{{GEO}}_{FILE_STEM}.parquet")
+    print(f"Upload : {upload_to_azure}")
+    print("=" * 60)
+
+    frames: List[pd.DataFrame] = []
+    run_log = ReportRunLog(CLIENT, "replenished_inventory")
+    try:
+        for geo in selected:
+            try:
+                tracker = build_geography_tracker(geo)
+                if not tracker.empty:
+                    frames.append(tracker)
+                run_log.append(f"[{CLIENT}] [{geo}] rows={len(tracker):,}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{CLIENT}] [{geo}] ERROR: {exc}")
+                run_log.append(f"[{CLIENT}] [{geo}] ERROR: {exc}")
+
+        master = (
+            pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
+        )
+        print(
+            f"\n[{CLIENT}] combined replenished inventory "
+            f"geos_ok={len(frames)}/{len(selected)} rows={len(master):,}"
+        )
+        run_log.append(
+            f"[{CLIENT}] combined geos_ok={len(frames)}/{len(selected)} rows={len(master):,}"
+        )
+        if save_output and not master.empty:
+            saved = save_geography_outputs(master, folder)
+            if upload_to_azure and saved:
+                upload_trackers(saved)
+    finally:
+        run_log.flush()
+
+    print("-" * 60)
+    print(f"Done. Master shape: {master.shape}")
+    return master
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="KNC Amazon replenished inventory tracker (per geography)"
+    )
+    parser.add_argument("--geos", default=None, help="Comma-separated geo codes (UK,DE,AE)")
+    parser.add_argument("--no-save", action="store_true")
+    parser.add_argument("--no-azure", action="store_true", help="Skip Azure upload")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> pd.DataFrame:
+    args = parse_args(argv)
+    geos = (
+        [g.strip() for g in str(args.geos).split(",") if g.strip()]
+        if args.geos
+        else None
+    )
+    master = build_replenished_inventory(
+        geos=geos if geos else PROCESS_GEOS,
+        save_output=not args.no_save,
+        upload_to_azure=UPLOAD_TO_AZURE and not args.no_azure,
+    )
+    if not master.empty:
+        print(master.shape)
+        print(master.head())
+        print(master.columns.tolist())
+    return master
+
+
+def run(
+    *,
+    client: str = CLIENT,
+    geos: Optional[Sequence[str]] = None,
+    **_kwargs,
+) -> pd.DataFrame:
+    """Pipeline entrypoint. Client is KNC; other clients are ignored."""
+    key = str(client or CLIENT).strip().upper()
+    if key != CLIENT:
+        print(f"[WARN] replenished inventory is KNC-only; ignoring client={key}")
+    argv: List[str] = []
+    if geos:
+        argv.extend(["--geos", ",".join(str(g) for g in geos)])
+    return main(argv)
+
+
+if __name__ == "__main__":
+    main()
+    print_script_completed("replenished_inventory_qty")

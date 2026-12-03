@@ -41,6 +41,8 @@ SELECT_COLUMNS = [
     "Product CoGS",
     "Product Name",
     "Amazon Selling Price",
+    "Case value",
+    "Units per pallet",
     "Type",
     "SKU",
     "ON_1",

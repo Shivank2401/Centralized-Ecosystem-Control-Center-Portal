@@ -5,6 +5,10 @@ Back-compat wrapper — ESH shipping queue.
 Prefer the shared module:
   report_script/shipping_queue/shipping_queue_report.py
   python .../shipping_queue_report.py --client ESH
+
+Azure output:
+  container thrive-client-ecosoulhome
+  sanity_data/shipping_queue/{GEO}_shipping_queue.parquet
 """
 
 from __future__ import annotations
