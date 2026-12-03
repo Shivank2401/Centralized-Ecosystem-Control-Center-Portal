@@ -60,7 +60,7 @@ SAVE_OUTPUT = True
 UPLOAD_TO_AZURE = True
 
 AZURE_CONTAINER = "thrive-client-kinetica"
-AZURE_BLOB_FOLDER = "sanity_data/datahive"
+AZURE_BLOB_FOLDER = "sanity_data/datahive/replenished_inventory"
 OUTPUT_SUBDIR = "replenished_inventory"
 FILE_STEM = "replenished_inventory_tracker"
 
@@ -542,14 +542,31 @@ def build_geography_tracker(geo: str) -> pd.DataFrame:
 
     print(f">>> STEP: [{geo}] lead-time DOS and estimated shipment qty")
     main["sellable_with_inbound"] = main["total_receiving_qty"] + main["amazon_sellable"]
+
+    # Calculate lead time adjusted inventory
     main["lead_time_adjusted_inventory"] = np.where(
         main["sellable_with_inbound"] == 0,
         0,
         main["sellable_with_inbound"] - (LEAD_TIME_DAYS * main["daily_run_rate_30days"]),
     )
-    main["lead_time_adjusted_dos"] = (
-        main["lead_time_adjusted_inventory"] / main["daily_run_rate_30days"]
-    ).replace([np.inf, -np.inf], 0).fillna(0)
+
+    # Divide numpy arrays. np.divide on a Series still divides by 0 and raises
+    # when any SKU has daily_run_rate_30days == 0 (DE / AE).
+    rate_30 = (
+        pd.to_numeric(main["daily_run_rate_30days"], errors="coerce")
+        .fillna(0)
+        .to_numpy(dtype=float)
+    )
+    adjusted = (
+        pd.to_numeric(main["lead_time_adjusted_inventory"], errors="coerce")
+        .fillna(0)
+        .to_numpy(dtype=float)
+    )
+    lead_dos = np.zeros(len(main), dtype=float)
+    np.divide(adjusted, rate_30, out=lead_dos, where=rate_30 != 0)
+    main["lead_time_adjusted_dos"] = lead_dos
+    
+    # Calculate estimated shipment qty
     main["estimated_shipment_qty"] = (
         (TARGET_DOS - main["lead_time_adjusted_dos"]) * main["daily_run_rate_30days"]
     ).clip(lower=0)
