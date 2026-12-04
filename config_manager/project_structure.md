@@ -376,7 +376,7 @@ Hide: `enabled: false`. Portal **Developer → Add Report** can also register up
 
 **Retail** (`retail/`): KeHE, Sprouts, Walmart Scintilla — ESH `CLIENT_CONFIGS` + `>>> STEP`; shared `azure_csv_sync` for KeHE/Sprouts CSV append. ETL / Azure semantics unchanged.
 
-**Shipping queue** (`shipping_queue/`): shared `shipping_queue_report.py` (ESH+KNC like orders `CLIENT_CONFIGS`). Geos from pipeline/CLI; SKU via `esh_sku_cleaning` / `knc_sku_cleaning`; local `sanity_data/{CLIENT}/shipping_queue/{GEO}_*`; Azure `CONTAINER_NAME_{ESH|KNC}/sanity_data/shipping_queue/`. Legacy `esh_shipping_queue` / `knc_shipping_queue` wrappers kept (disabled in report.yaml).
+**Shipping queue** (`shipping_queue/`): shared `shipping_queue_report.py` (ESH+KNC like orders `CLIENT_CONFIGS`). Geos from pipeline/CLI; SKU via `esh_sku_cleaning` / `knc_sku_cleaning`; local `sanity_data/{CLIENT}/shipping_queue/{GEO}_*`; Azure `CONTAINER_NAME_{ESH|KNC}/sanity_data/shipping_queue/`. End of run prints a boxed previous-vs-current checklist (`new_shipment`, `shipment_missing`, `mskus_changed`, quantity sum deltas, `status_advanced`, `receiving_date_added`, `shipment_closed`, `overall_change`). Legacy `esh_shipping_queue` / `knc_shipping_queue` wrappers kept (disabled in report.yaml).
 
 ---
 

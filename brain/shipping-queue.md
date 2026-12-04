@@ -33,6 +33,23 @@ winning status are retained (no quantity aggregation).
   - blob `sanity_data/shipping_queue/{GEO}_shipping_queue.parquet` (CSV uses the same stem)
   - local files stay `{GEO}_amazon_shipping_queue.*`
 
+## End-of-run checklist
+Printed once after every selected geography finishes (ESH and KNC). Each geo is a boxed block marked `>>> CHECKLIST BEGIN` / `>>> CHECKLIST END`. Comparison is the previous local file versus the file this run saved.
+
+| Check | Rule |
+|-------|------|
+| `new_shipment` / `shipment_missing` | `shipment_id` added or dropped |
+| `mskus_changed` | `total_skus` (mskus) changed for a shipment id |
+| `expected_qty_changed` | sum of `total_expected_quantity` changed (delta = previous − current) |
+| `received_qty_changed` | sum of `total_received_quantity` changed |
+| `discrepancy_changed` | sum of `total_discrepancy_quantity` changed |
+| `status_advanced` | lifecycle priority increased |
+| `receiving_date_added` | receiving date was blank and is now filled |
+| `shipment_closed` | status became CLOSED |
+| `overall_change` | any flag above is YES |
+
+The first run has no previous file, so flags stay NO and the saved file becomes the baseline.
+
 ## Run
 ```bash
 python report_script/shipping_queue/shipping_queue_report.py --client ESH --geos US,AE

@@ -330,3 +330,66 @@ def load_sheet(
         f"{len(df):,} rows x {len(df.columns)} cols"
     )
     return df
+
+
+def distinct_sku_count(df: pd.DataFrame) -> int:
+    """Unique non-blank SKUs. Blank and 0 (from fillna) are not SKUs."""
+    if df is None or df.empty or "sku" not in df.columns:
+        return 0
+    skus = df["sku"].astype(str).str.strip()
+    skus = skus.loc[~skus.str.lower().isin({"", "nan", "none", "0", "0.0"})]
+    return int(skus.nunique())
+
+
+def print_cogs_sku_checklist(client: str, tables: Dict[str, pd.DataFrame]) -> None:
+    """
+    End-of-run checklist: distinct SKU count for each geography and platform.
+
+    Printed as one box the run screen can lift into the Checklist panel.
+    """
+    client_code = str(client).strip().upper()
+    rows: list[tuple[str, str, int, int]] = []
+    for key, frame in tables.items():
+        stem = str(key).removesuffix("_cogs")
+        geo, _, platform = stem.partition("_")
+        geo = (geo or "?").upper()
+        platform = platform or "amazon"
+        if frame is not None and not frame.empty:
+            if "country" in frame.columns:
+                countries = frame["country"].astype(str).str.strip().str.upper()
+                geo = countries.mode().iloc[0] if not countries.empty else geo
+            if "channel" in frame.columns:
+                channels = frame["channel"].astype(str).str.strip().str.lower()
+                platform = channels.mode().iloc[0] if not channels.empty else platform
+        rows.append((geo, platform, distinct_sku_count(frame), 0 if frame is None else len(frame)))
+
+    rows.sort(key=lambda item: (item[0], item[1]))
+    width = 68
+    bar = "+" + ("-" * width) + "+"
+
+    def row(text: str) -> str:
+        text = str(text).replace("\n", " ")
+        if len(text) > width - 2:
+            text = text[: width - 5] + "..."
+        return "| " + text.ljust(width - 2) + " |"
+
+    lines = [
+        f">>> CHECKLIST BEGIN client={client_code} geo=ALL kind=cogs",
+        bar,
+        row(f"CHECKLIST  {client_code} COGS  SKU count by geo and platform"),
+        bar,
+        row(f"{'GEO':<8} {'PLATFORM':<12} {'SKU_COUNT':>10} {'ROWS':>8}"),
+    ]
+    total_skus = 0
+    total_rows = 0
+    if not rows:
+        lines.append(row("(no slices)"))
+    for geo, platform, sku_n, row_n in rows:
+        total_skus += sku_n
+        total_rows += row_n
+        lines.append(row(f"{geo:<8} {platform:<12} {sku_n:>10,} {row_n:>8,}"))
+    lines.append(row(f"{'TOTAL':<8} {'':<12} {total_skus:>10,} {total_rows:>8,}"))
+    lines.append(bar)
+    lines.append(f"FLAG sku_count NO count={total_skus}")
+    lines.append(">>> CHECKLIST END")
+    print("\n" + "\n".join(lines))

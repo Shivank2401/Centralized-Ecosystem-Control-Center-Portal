@@ -9,6 +9,9 @@ Prefer the shared module:
 Azure output:
   container thrive-client-ecosoulhome
   sanity_data/shipping_queue/{GEO}_shipping_queue.parquet
+
+At the end of the run the shared report prints a boxed checklist
+(previous local file vs this run) for each ESH geography.
 """
 
 from __future__ import annotations

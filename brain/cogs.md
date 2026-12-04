@@ -41,5 +41,8 @@ No need to store the filename in YAML — channel name *is* the stem.
 
 Shopify orders reads filters from `geography.yaml` → `channels.shopify` (not hardcoded).
 
+## SKU checklist
+`esh_cogs.py` and `knc_cogs.py` print one checklist after the Azure upload. It counts distinct `sku` values for each geography and platform (amazon or shopify). Blank and `0` are not counted. The run screen shows the box in Checklist.
+
 ## Excel workbook
 `ESH_COGS_PATH` / `KNC_COGS_PATH` + `excel_sheet` are for **want_to_update** (Excel → Azure) only.

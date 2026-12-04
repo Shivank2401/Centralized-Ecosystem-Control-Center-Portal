@@ -176,3 +176,42 @@ body {
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
 }
+
+@keyframes portal-route-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+@keyframes portal-route-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.portal-route-flow {
+  stroke-dasharray: 4 4;
+  animation: portal-route-flow 5.5s linear infinite;
+}
+
+.portal-route-ping {
+  animation: portal-route-ping 5.5s ease-out infinite;
+}
+
+@keyframes portal-cipher-rise {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-50%);
+  }
+}
+
+.portal-cipher-rise {
+  animation: portal-cipher-rise 15.5s linear infinite;
+}

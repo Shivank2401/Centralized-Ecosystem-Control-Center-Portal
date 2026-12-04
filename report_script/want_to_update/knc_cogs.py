@@ -152,6 +152,7 @@ def process_cogs(
         )
 
     print(f"\nKNC COGS Azure upload done — {len(tables)} slice(s).")
+    cogs_io.print_cogs_sku_checklist(CLIENT, tables)
     return tables
 
 

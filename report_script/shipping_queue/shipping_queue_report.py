@@ -919,6 +919,273 @@ def upload_outputs_to_azure(
 
 
 # =============================================================================
+# CHECKLIST — previous local file vs the file this run just saved
+# =============================================================================
+
+CHECKLIST_BEGIN = ">>> CHECKLIST BEGIN"
+CHECKLIST_END = ">>> CHECKLIST END"
+
+
+def load_previous_shipping_output(
+    country_code: str,
+    output_dir: Path | None = None,
+    *,
+    client_code: str = CLIENT,
+) -> pd.DataFrame:
+    """Read the last saved local shipping file (parquet, else csv). Empty if none."""
+    csv_path, pq_path = local_output_paths(
+        country_code, output_dir, client_code=client_code
+    )
+    if pq_path.is_file():
+        try:
+            frame = pd.read_parquet(pq_path)
+            print(f"[checklist] previous parquet {pq_path.name} rows={len(frame):,}")
+            return frame
+        except Exception as exc:  # noqa: BLE001
+            print(f"[checklist] previous parquet unreadable ({exc})")
+    if csv_path.is_file():
+        try:
+            frame = pd.read_csv(csv_path)
+            print(f"[checklist] previous csv {csv_path.name} rows={len(frame):,}")
+            return frame
+        except Exception as exc:  # noqa: BLE001
+            print(f"[checklist] previous csv unreadable ({exc})")
+    print("[checklist] no previous local file — this run is the baseline")
+    return pd.DataFrame()
+
+
+def _col_sum(df: pd.DataFrame, column: str) -> float:
+    if df is None or df.empty or column not in df.columns:
+        return 0.0
+    return float(pd.to_numeric(df[column], errors="coerce").fillna(0).sum())
+
+
+def _shipment_view(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per shipment_id: mskus, status priority, receiving date."""
+    columns = ["shipment_id", "total_skus", "status_prio", "receiving_date"]
+    if df is None or df.empty or "shipment_id" not in df.columns:
+        return pd.DataFrame(columns=columns)
+    work = df.copy()
+    work["shipment_id"] = work["shipment_id"].astype(str).str.strip()
+    work = work.loc[~work["shipment_id"].isin({"", "nan", "None", "NaN"})]
+    if work.empty:
+        return pd.DataFrame(columns=columns)
+    if "shipment_status" in work.columns:
+        keys = _normalize_status_key(work["shipment_status"])
+        work["status_prio"] = _status_priority_series(keys)
+    else:
+        work["status_prio"] = -1
+    if "total_skus" in work.columns:
+        work["total_skus"] = pd.to_numeric(work["total_skus"], errors="coerce")
+    else:
+        work["total_skus"] = pd.NA
+    if "receiving_date" in work.columns:
+        work["receiving_date"] = pd.to_datetime(work["receiving_date"], errors="coerce")
+    else:
+        work["receiving_date"] = pd.NaT
+    grouped = (
+        work.groupby("shipment_id", sort=False)
+        .agg(
+            total_skus=("total_skus", "max"),
+            status_prio=("status_prio", "max"),
+            receiving_date=("receiving_date", "max"),
+        )
+        .reset_index()
+    )
+    return grouped
+
+
+def _sample_ids(ids: Sequence[str], limit: int = 5) -> str:
+    shown = [str(i) for i in list(ids)[:limit]]
+    if not shown:
+        return ""
+    extra = len(list(ids)) - len(shown)
+    text = ", ".join(shown)
+    if extra > 0:
+        text += f" +{extra}"
+    return text
+
+
+def _yn(flag: bool) -> str:
+    return "YES" if flag else "NO"
+
+
+def _box_rows(title: str, rows: Sequence[str], width: int = 72) -> list[str]:
+    bar = "+" + ("-" * width) + "+"
+
+    def row(text: str) -> str:
+        text = " ".join(str(text).split())
+        if len(text) > width - 2:
+            text = text[: width - 5] + "..."
+        return "| " + text.ljust(width - 2) + " |"
+
+    lines = [bar, row(title), bar]
+    lines.extend(row(item) for item in rows)
+    lines.append(bar)
+    return lines
+
+
+def format_shipping_run_checklist(
+    client: str,
+    geo: str,
+    previous: pd.DataFrame,
+    current: pd.DataFrame,
+) -> str:
+    """
+    Compare the previous local shipping file with the file this run saved.
+
+    Quantity flags use column sums (previous sum - current sum).
+    Shipment flags are shipment_id level.
+    """
+    client_code = str(client).strip().upper()
+    geo_code = str(geo).strip().upper()
+    had_previous = previous is not None and not previous.empty
+    prev_ids = _shipment_view(previous)
+    curr_ids = _shipment_view(current)
+    prev_set = set(prev_ids["shipment_id"]) if not prev_ids.empty else set()
+    curr_set = set(curr_ids["shipment_id"]) if not curr_ids.empty else set()
+    new_ids = sorted(curr_set - prev_set) if had_previous else []
+    missing_ids = sorted(prev_set - curr_set) if had_previous else []
+
+    merged = prev_ids.merge(curr_ids, on="shipment_id", how="inner", suffixes=("_prev", "_curr"))
+    mskus_changed: list[str] = []
+    status_advanced: list[str] = []
+    receiving_added: list[str] = []
+    closed_ids: list[str] = []
+    if not merged.empty:
+        prev_msku = pd.to_numeric(merged["total_skus_prev"], errors="coerce")
+        curr_msku = pd.to_numeric(merged["total_skus_curr"], errors="coerce")
+        msku_diff = prev_msku.notna() & curr_msku.notna() & prev_msku.ne(curr_msku)
+        mskus_changed = merged.loc[msku_diff, "shipment_id"].astype(str).tolist()
+
+        prev_prio = pd.to_numeric(merged["status_prio_prev"], errors="coerce").fillna(-1)
+        curr_prio = pd.to_numeric(merged["status_prio_curr"], errors="coerce").fillna(-1)
+        advanced = (curr_prio > prev_prio) & (curr_prio > 0)
+        status_advanced = merged.loc[advanced, "shipment_id"].astype(str).tolist()
+
+        prev_recv = pd.to_datetime(merged["receiving_date_prev"], errors="coerce")
+        curr_recv = pd.to_datetime(merged["receiving_date_curr"], errors="coerce")
+        added = prev_recv.isna() & curr_recv.notna()
+        receiving_added = merged.loc[added, "shipment_id"].astype(str).tolist()
+
+        just_closed = curr_prio.eq(SHIPMENT_STATUS_PRIORITY["CLOSED"]) & prev_prio.ne(
+            SHIPMENT_STATUS_PRIORITY["CLOSED"]
+        )
+        closed_ids = merged.loc[just_closed, "shipment_id"].astype(str).tolist()
+
+    qty_fields = (
+        ("expectedQuantity_item", "total_expected_quantity", "expected_qty_changed"),
+        ("totalReceivedQuantity", "total_received_quantity", "received_qty_changed"),
+        ("totalDiscrepancyQuantity", "total_discrepancy_quantity", "discrepancy_changed"),
+    )
+    qty_rows: list[tuple[str, str, float, float, float, bool]] = []
+    for label, column, flag_name in qty_fields:
+        prev_sum = _col_sum(previous, column)
+        curr_sum = _col_sum(current, column)
+        delta = prev_sum - curr_sum
+        changed = had_previous and abs(delta) > 1e-6
+        qty_rows.append((label, flag_name, prev_sum, curr_sum, delta, changed))
+
+    new_flag = had_previous and bool(new_ids)
+    missing_flag = had_previous and bool(missing_ids)
+    msku_flag = had_previous and bool(mskus_changed)
+    advanced_flag = had_previous and bool(status_advanced)
+    recv_flag = had_previous and bool(receiving_added)
+    closed_flag = had_previous and bool(closed_ids)
+    overall = any(
+        (
+            new_flag,
+            missing_flag,
+            msku_flag,
+            advanced_flag,
+            recv_flag,
+            closed_flag,
+            any(item[5] for item in qty_rows),
+        )
+    )
+
+    def count_line(name: str, flag: bool, ids: Sequence[str]) -> str:
+        sample = _sample_ids(ids)
+        suffix = f"  {sample}" if sample else ""
+        return f"{name:<24} {_yn(flag):<3}  count={len(ids):<5}{suffix}"
+
+    rows = [
+        "Compared: previous local file vs this run's saved file",
+        "Baseline only — flags stay NO until a previous file exists"
+        if not had_previous
+        else f"Previous rows={len(previous):,}  Current rows={len(current):,}",
+        "",
+        "shipmentId",
+        count_line("  new_shipment", new_flag, new_ids),
+        count_line("  shipment_missing", missing_flag, missing_ids),
+        "mskus (change by shipment id)",
+        count_line("  mskus_changed", msku_flag, mskus_changed),
+    ]
+    for label, flag_name, prev_sum, curr_sum, delta, changed in qty_rows:
+        rows.append(label)
+        rows.append(
+            f"  prev={prev_sum:,.2f}  current={curr_sum:,.2f}  delta(prev-current)={delta:,.2f}"
+        )
+        rows.append(f"  {flag_name:<24} {_yn(changed)}")
+    rows.extend(
+        [
+            count_line("status_advanced", advanced_flag, status_advanced),
+            count_line("receiving_date_added", recv_flag, receiving_added),
+            count_line("shipment_closed", closed_flag, closed_ids),
+            f"{'overall_change':<24} {_yn(overall)}",
+        ]
+    )
+
+    flags = [
+        f"FLAG new_shipment {_yn(new_flag)} count={len(new_ids)}",
+        f"FLAG shipment_missing {_yn(missing_flag)} count={len(missing_ids)}",
+        f"FLAG mskus_changed {_yn(msku_flag)} count={len(mskus_changed)}",
+    ]
+    for label, flag_name, prev_sum, curr_sum, delta, changed in qty_rows:
+        flags.append(
+            f"FLAG {flag_name} {_yn(changed)} "
+            f"prev={prev_sum:.2f} current={curr_sum:.2f} delta={delta:.2f}"
+        )
+    flags.extend(
+        [
+            f"FLAG status_advanced {_yn(advanced_flag)} count={len(status_advanced)}",
+            f"FLAG receiving_date_added {_yn(recv_flag)} count={len(receiving_added)}",
+            f"FLAG shipment_closed {_yn(closed_flag)} count={len(closed_ids)}",
+            f"FLAG overall_change {_yn(overall)}",
+        ]
+    )
+    if not had_previous:
+        flags.insert(0, "ALERT no_previous_run baseline=created")
+
+    lines = [
+        f"{CHECKLIST_BEGIN} client={client_code} geo={geo_code} kind=shipping_queue",
+        *_box_rows(f"CHECKLIST  {client_code} / {geo_code}  shipping queue", rows),
+        *flags,
+        CHECKLIST_END,
+    ]
+    return "\n".join(lines)
+
+
+def format_shipping_error_checklist(client: str, geo: str, message: str) -> str:
+    client_code = str(client).strip().upper()
+    geo_code = str(geo).strip().upper()
+    text = " ".join(str(message).split()) or "unknown error"
+    rows = [
+        "This geography did not finish.",
+        text,
+        f"{'overall_change':<24} YES",
+    ]
+    lines = [
+        f"{CHECKLIST_BEGIN} client={client_code} geo={geo_code} kind=shipping_queue",
+        *_box_rows(f"CHECKLIST  {client_code} / {geo_code}  ERROR", rows),
+        f"ERROR {text}",
+        "FLAG overall_change YES",
+        CHECKLIST_END,
+    ]
+    return "\n".join(lines)
+
+
+# =============================================================================
 # PIPELINE — one country end-to-end
 # =============================================================================
 
@@ -931,13 +1198,20 @@ def process_country(
     day: date | datetime | None = None,
     lookback_days: int = LOOKBACK_DAYS,
     upload_to_azure: bool = True,
-) -> str:
-    """Download → map SKUs → clean → save local → optional Azure upload."""
+) -> tuple[str, str]:
+    """Download → map SKUs → clean → save local → optional Azure upload.
+
+    Returns (local csv path or "", checklist text). The checklist is printed
+    once, after every geography in the run has finished.
+    """
     cc = normalize_country_code(geo["country_code"])
     client = cfg.client_code
     prefix = f"[{client}/{cc}]"
+    folder = Path(output_folder)
 
     print(f"\n{'=' * 60}\nShipping Queue - {client}/{cc} - START\n{'=' * 60}")
+    print(f"\n>>> STEP: [{cc}] read previous local file for checklist")
+    previous = load_previous_shipping_output(cc, folder, client_code=client)
 
     print(f"\n>>> STEP: [{cc}] load COGS / SKU mapping ({cfg.sku_backend}_sku_cleaning)")
     try:
@@ -945,10 +1219,10 @@ def process_country(
         print(f"{prefix} SKU mapping entries: {len(sku_mapping):,}")
     except FileNotFoundError as exc:
         print(f"{prefix} {exc}")
-        return ""
+        return "", format_shipping_error_checklist(client, cc, str(exc))
     except Exception as exc:
         print(f"{prefix} COGS / SKU mapping failed: {exc}")
-        return ""
+        return "", format_shipping_error_checklist(client, cc, f"COGS / SKU mapping failed: {exc}")
 
     print(f"\n>>> STEP: [{cc}] download raw shipping queue (json/csv/parquet)")
     try:
@@ -974,14 +1248,14 @@ def process_country(
     )
     if out_df.empty:
         print(f"{prefix} No rows after processing (nothing to save/upload).")
-        return ""
+        return "", format_shipping_run_checklist(client, cc, previous, pd.DataFrame())
 
     out_df["country"] = cc
     out_df["client"] = client
 
     print(f"\n>>> STEP: [{cc}] save local CSV + parquet")
     final_df, csv_path, pq_path = save_local_outputs(
-        out_df, cc, Path(output_folder), client_code=client
+        out_df, cc, folder, client_code=client
     )
     local_path = str(csv_path)
 
@@ -1006,8 +1280,9 @@ def process_country(
         except Exception as exc:
             print(f"{prefix} Azure upload skipped: {type(exc).__name__}: {exc}")
 
+    checklist = format_shipping_run_checklist(client, cc, previous, final_df)
     print(f"{'=' * 60}\nShipping Queue - {client}/{cc} - DONE\n{'=' * 60}")
-    return local_path
+    return local_path, checklist
 
 
 # =============================================================================
@@ -1104,8 +1379,9 @@ def _run_with_args(args: argparse.Namespace) -> list[str]:
 
     print("\n>>> STEP: process selected countries")
     finished: list[str] = []
+    checklists: list[str] = []
     for code in selected:
-        path = process_country(
+        path, checklist = process_country(
             cfg,
             geographies[code],
             output_folder,
@@ -1116,7 +1392,14 @@ def _run_with_args(args: argparse.Namespace) -> list[str]:
         if path:
             print(f"Finished: {path}")
             finished.append(path)
+        if checklist:
+            checklists.append(checklist)
 
+    print(f"\n>>> STEP: {client} shipping queue checklist ({len(checklists)} geo(s))")
+    if checklists:
+        print("\n".join(checklists))
+    else:
+        print("No checklist — no geographies were processed.")
     print(f"\n>>> STEP: {client} shipping queue complete ({len(finished)} file(s))")
     return finished
 
